@@ -30,6 +30,9 @@
   <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M7 6.3a7.5 7.5 0 1 0 10 0" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></symbol>
   <symbol id="i-up" viewBox="0 0 24 24"><path d="M5 15l7-7 7 7" fill="none" stroke="currentColor" stroke-width="3"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" stroke-width="3"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 16v-4M11.5 16V8M16 16v-6M20 16V5" stroke="currentColor" stroke-width="2.4"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5h6l2 2h10V19H3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2.1-5M19 4v4h-4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
 </svg>
 
@@ -50,6 +53,7 @@
 <nav class="iconbar">
   <button class="tab active" data-tab="stations" title="Stations"><svg><use href="#i-flask"/></svg><span>Stations</span></button>
   <button class="tab" data-tab="inventory" title="Inventory crafting"><svg><use href="#i-bag"/></svg><span>Inventory</span></button>
+  <button class="tab" data-tab="stats" title="Run stats and bench health"><svg><use href="#i-chart"/></svg><span>Stats</span></button>
   <button class="tab" data-tab="calibrate" title="Calibrate beds"><svg><use href="#i-target"/></svg><span>Calibrate</span></button>
   <button class="tab" data-tab="settings" title="Hotkeys &amp; options"><svg><use href="#i-keys"/></svg><span>Settings</span></button>
 </nav>
@@ -69,6 +73,7 @@
       <div class="statrow"><svg><use href="#i-target"/></svg><span>CURRENT</span><b id="r-current">–</b></div>
       <div class="statrow"><svg><use href="#i-gear"/></svg><span>CYCLE</span><b id="r-cycle">–</b></div>
       <div class="statrow"><svg><use href="#i-play"/></svg><span>NEXT RUN</span><b id="r-next">–</b></div>
+      <div class="statrow"><svg><use href="#i-chart"/></svg><span>THIS RUN</span><b id="r-run">–</b></div>
     </div>
     <div class="bar"><div class="fill" id="bar-fill"></div></div>
 
@@ -118,6 +123,24 @@
       </div>
     </div>
 
+    <!-- STATS -->
+    <div class="page hidden" data-page="stats">
+      <div class="phead"><span class="on">RUN</span><span class="off" id="stats-when">NO RUN YET</span></div>
+      <div class="tiles" id="tiles"></div>
+      <div class="subhead"><svg><use href="#i-chart"/></svg>CYCLES <i id="cyc-sum"></i></div>
+      <div class="cycles" id="cycles"><p class="hint">Bars appear after the first cycle.</p></div>
+      <div class="subhead"><svg><use href="#i-bed"/></svg>BEDS</div>
+      <div class="bedstats" id="bedstats"></div>
+      <div class="subhead"><svg><use href="#i-target"/></svg>PROBLEM BENCHES <i id="prob-sum"></i></div>
+      <p class="hint small">Targets that missed this run, worst first. A target that fails several visits in a row is skipped for a while; RETRY puts it back at the next visit.</p>
+      <div class="problems" id="problems"></div>
+      <div class="btnrow left">
+        <button class="arkbtn small" id="btn-unskip-all"><svg><use href="#i-retry"/></svg><span>RETRY ALL SKIPPED</span></button>
+        <button class="arkbtn small" data-open="fails"><svg><use href="#i-folder"/></svg><span>FAILURE SHOTS</span></button>
+        <button class="arkbtn small" data-open="logs"><svg><use href="#i-folder"/></svg><span>LOG FOLDER</span></button>
+      </div>
+    </div>
+
     <!-- CALIBRATE -->
     <div class="page hidden" data-page="calibrate">
       <div class="phead"><span class="on">CALIBRATE</span><span class="off">BEDS</span></div>
@@ -137,19 +160,27 @@
         <div class="field"><label>Start / pause</label><button class="keycap" id="k-start">F9</button></div>
         <div class="field"><label>Stop</label><button class="keycap" id="k-stop">F10</button></div>
       </div>
-      <label class="check big"><input type="checkbox" id="f-overlay"><span>Show progress overlay in game (top-left)</span></label>
+      <label class="check big"><input type="checkbox" id="f-overlay"><span>Show progress overlay in game (bottom-right)</span></label>
       <div class="phead" style="margin-top: 22px"><span class="on">PHONE</span><span class="off">ALERTS</span></div>
       <p class="hint">Get a notification when the bot pauses, crashes, or ARK freezes or closes. Install the free <b>ntfy</b> app, tap <b>+</b>, subscribe to the topic below, then press SEND TEST. Anyone who knows the topic can read the alerts, so keep it random.</p>
       <div class="grid2">
         <div class="field"><label>ntfy topic</label><input id="f-ntfy" type="text" spellcheck="false" autocomplete="off"></div>
         <div class="field"><label>&nbsp;</label><button class="arkbtn small" id="btn-ntfy-test"><span>SEND TEST</span></button></div>
+        <div class="field"><label>Alert if one station pass misses (0 = off)</label><div class="suffix"><input id="f-alert-missed" type="number" min="0" step="1"><span>benches</span></div></div>
       </div>
     </div>
   </section>
 
   <!-- bottom: log, styled like the in-game chat -->
   <section class="panel log">
-    <div class="loghead">LOG</div>
+    <div class="loghead">LOG
+      <div class="logtools">
+        <button class="lt active" data-lf="all">ALL</button>
+        <button class="lt" data-lf="bad">PROBLEMS</button>
+        <input id="log-q" type="text" placeholder="filter…" spellcheck="false" autocomplete="off">
+        <button class="lt" id="log-clear" title="clear the log view">CLEAR</button>
+      </div>
+    </div>
     <div class="logbody" id="log"></div>
   </section>
 </main>

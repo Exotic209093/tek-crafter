@@ -39,6 +39,7 @@ Needs Python 3.12+ with `numpy` and `Pillow`, and Node 20+.
 | `templates/` | screen-check templates and room reference strips |
 | `ark_chem_config.json` | stations, recipes, per-bed calibrated aims, hotkeys |
 | `ark_chem_app.pyw` | old tkinter app (superseded by `desktop/`) |
+| `test_checks.py`, `test_stats.py` | offline checks (templates; run stats and alerts) |
 | other `*_test.py`, `calib_*.py` | calibration / diagnosis helpers |
 
 ## Requirements in game

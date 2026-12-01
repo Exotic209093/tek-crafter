@@ -32,6 +32,11 @@ See README.md for layout. Facts that aren't obvious from the code:
   hooks the game's rendering) sat at 14.8 GB and kept growing. The backend now closes it at bot start
   and every minute (`app.kill_capture`, default on; logged to the health log). While ARK's window is
   hung, `Control.check()` holds instead of sending input; a hang of 20 s+ raises `FocusLost` on recovery.
+- Run stats: `ark_chem.RunStats` on `Control.stats` (per-target ok/fail + reasons, cycles, skips); the
+  server streams it as `{"ev": "stats"}` for the Stats tab and saves the finished run to
+  `logs/last_run.json`. `Control.unskip` takes retry requests from the app. `app.alert_missed` (default 5)
+  sends a phone alert when one station pass misses that many targets. The bot can't tell an empty bench
+  from a full one: pressing craft without materials raises no error.
 - Inventory crafting is still unverified in game (`shots/inv_debug/` holds per-step screenshots).
 
 ## Verify
@@ -39,5 +44,6 @@ See README.md for layout. Facts that aren't obvious from the code:
 ```
 python -m py_compile ark_chem.py bot_server.py calibrate_bed.py aimfind.py slotpick.py
 python test_checks.py
+python test_stats.py
 node --check desktop/main.js; node --check desktop/renderer/app.js; node --check desktop/renderer/overlay.js
 ```

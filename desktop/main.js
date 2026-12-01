@@ -16,7 +16,7 @@ const ICON = path.join(__dirname, "assets", "icon.png");
 const CAPTURE = process.env.TEK_CAPTURE || "";       // test mode: render to PNG and quit
 const PANEL_W = 1240, PANEL_H = 860;
 // HUD sits bottom-right: nothing the bot reads on screen is there
-const HUD_W = 500, HUD_H = 118;
+const HUD_W = 500, HUD_H = 168;
 
 let panel, hud, tray, backend;
 let lastState = null;
@@ -130,7 +130,9 @@ async function capture() {
     ev: "status", running: true, job: "loop", paused: false, focused: true,
     status: "CB1B #12 (12/17)", next_run: null,
     progress: { station: "CB1", bed: "CB1B", label: "Chem benches", current: "CB1B #12",
-                done: 11, failed: 0, visited: 11, total: 17, cycle: 3 },
+                done: 11, failed: 1, visited: 12, total: 17, cycle: 3 },
+    run: { started: Date.now() / 1000 - 4380, crafted: 214, missed: 9, cycles: 2, skipped: 1,
+           last_error: [Date.now() / 1000 - 95, "CB2C #14: inventory never opened"] },
   });
   if (!process.env.TEK_CAPTURE_IDLE) panel.webContents.send("ev", { ev: "fake_status" });
   await new Promise((r) => setTimeout(r, 900));
@@ -139,7 +141,7 @@ async function capture() {
   await panel.webContents.executeJavaScript(`document.querySelector('.content').scrollTop = 99999`);
   await new Promise((r) => setTimeout(r, 300));
   fs.writeFileSync(CAPTURE.replace(/\.png$/, "_recipes.png"), (await panel.webContents.capturePage()).toPNG());
-  for (const tab of ["inventory", "calibrate", "settings"]) {
+  for (const tab of ["inventory", "stats", "calibrate", "settings"]) {
     await panel.webContents.executeJavaScript(`document.querySelector('[data-tab=${tab}]').click()`);
     await new Promise((r) => setTimeout(r, 300));
     fs.writeFileSync(CAPTURE.replace(/\.png$/, `_${tab}.png`), (await panel.webContents.capturePage()).toPNG());

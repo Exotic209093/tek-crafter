@@ -678,6 +678,68 @@ class FocusLost(Exception):
     elsewhere, so camera/UI state is unknown. Only raised when Control.unattended."""
 
 
+def fail_reason(err):
+    """'CB1B #3: inventory never opened' -> 'inventory never opened'."""
+    return str(err).split(": ", 1)[-1]
+
+
+class RunStats:
+    """Counters for one bot run, shown on the app's Stats tab. Only the bot
+    thread writes; snapshot() is read from the server's status thread."""
+
+    def __init__(self, job):
+        self.job = job
+        self.started = time.time()
+        self.ended = None
+        self.cycles = 0
+        self.crafted = 0
+        self.missed = 0
+        self.targets = {}        # "bed|name" -> {bed, name, ok, fail, reasons{}, last_error, last_t}
+        self.skipped = {}        # "bed|name" -> epoch seconds the skip ends
+        self.cycle_log = []      # newest last: {n, end, crafted, missed, secs}
+        self.last_error = None   # (epoch, text)
+        self._cycle = {"crafted": 0, "missed": 0, "t0": time.time()}
+
+    def record(self, bed, name, ok, err=None):
+        t = self.targets.setdefault(f"{bed}|{name}", {
+            "bed": bed, "name": name, "ok": 0, "fail": 0, "reasons": {}, "last_error": "", "last_t": 0})
+        t["last_t"] = time.time()
+        if ok:
+            t["ok"] += 1
+            self.crafted += 1
+            self._cycle["crafted"] += 1
+            self.skipped.pop(f"{bed}|{name}", None)
+        else:
+            why = fail_reason(err)
+            t["fail"] += 1
+            t["reasons"][why] = t["reasons"].get(why, 0) + 1
+            t["last_error"] = why
+            self.missed += 1
+            self._cycle["missed"] += 1
+            self.last_error = (time.time(), f"{name}: {why}")
+
+    def error(self, text):
+        """A failure that isn't tied to one target (travel, map, bed)."""
+        self.last_error = (time.time(), text)
+
+    def end_cycle(self):
+        self.cycles += 1
+        c = self._cycle
+        self.cycle_log.append({"n": self.cycles, "end": time.time(), "crafted": c["crafted"],
+                               "missed": c["missed"], "secs": round(time.time() - c["t0"])})
+        del self.cycle_log[:-60]
+        self._cycle = {"crafted": 0, "missed": 0, "t0": time.time()}
+
+    def snapshot(self):
+        now = time.time()
+        return {"job": self.job, "started": self.started, "ended": self.ended,
+                "cycles": self.cycles, "crafted": self.crafted, "missed": self.missed,
+                # copies: the bot thread keeps writing while this is serialised
+                "targets": [dict(t, reasons=dict(t["reasons"])) for t in list(self.targets.values())],
+                "skipped": {k: v for k, v in dict(self.skipped).items() if v > now},
+                "cycle_log": list(self.cycle_log), "last_error": self.last_error}
+
+
 class Control:
     """Pause/stop flags for the bot. With hotkeys=True a background thread
     polls F9 (pause toggle) and F10 (stop); the desktop app passes
@@ -698,6 +760,9 @@ class Control:
         self.refocus_idle_s = 0
         self._lost_focus = False
         self.on_alert: "Callable[[str, str], object] | None" = None   # phone alert hook (bot_server)
+        self.on_station: "Callable[[dict], object] | None" = None     # called after each station pass
+        self.stats: "RunStats | None" = None
+        self.unskip = set()        # "bed|name" keys (or "*") the app asked to retry now
         if hotkeys:
             threading.Thread(target=self._poll, daemon=True).start()
 
@@ -1084,10 +1149,13 @@ class Bot:
         self.bed = bed
         targets = [t for t in targets if t.get("enabled", True)]
         skip_after = self.t.get("skip_after_fails", 0)
+        stats = self.ctl.stats if self.ctl else None
         failed = attempted = 0
+        self.last_reasons = {}       # failure reason -> count, for this pass
         for i, bench in enumerate(targets):
             if self.ctl:
                 self.ctl.status = f"{bench['name']} ({i + 1}/{len(targets)})"
+                self._apply_unskips()
             if progress is not None:
                 progress["current"] = bench["name"]
             key = (bed, bench["name"])
@@ -1101,6 +1169,8 @@ class Bot:
                     self.craft_bench(bench, layout)
                     if progress is not None:
                         progress["done"] += 1
+                    if stats:
+                        stats.record(bed, bench["name"], True)
                     self.fail_streak.pop(key, None)
                     break
                 except StepFailed as e:
@@ -1109,6 +1179,10 @@ class Bot:
                     self.recover()
                     if attempt == 2:
                         failed += 1
+                        why = fail_reason(e)
+                        self.last_reasons[why] = self.last_reasons.get(why, 0) + 1
+                        if stats:
+                            stats.record(bed, bench["name"], False, e)
                         if progress is not None:
                             progress["failed"] += 1
                         streak = self.fail_streak.get(key, 0) + 1
@@ -1116,6 +1190,8 @@ class Bot:
                         if skip_after and streak >= skip_after:
                             mins = self.t.get("skip_minutes", 60)
                             self.skip_until[key] = time.time() + mins * 60
+                            if stats:
+                                stats.skipped[f"{bed}|{bench['name']}"] = self.skip_until[key]
                             # one more miss after the break skips it again straight away
                             self.fail_streak[key] = skip_after - 1
                             back = time.strftime("%H:%M", time.localtime(self.skip_until[key]))
@@ -1126,6 +1202,21 @@ class Bot:
         self.face_home()
         self.last_attempted = attempted
         return failed
+
+    def _apply_unskips(self):
+        """Drop the skips the app asked to retry now ("*" = all of them)."""
+        while self.ctl.unskip:
+            req = self.ctl.unskip.pop()
+            for key in list(self.skip_until):
+                if req == "*" or req == f"{key[0]}|{key[1]}":
+                    self.skip_until.pop(key, None)
+                    self.fail_streak.pop(key, None)
+                    print(f"  {key[1]}: retrying now")
+            if self.ctl.stats:
+                if req == "*":
+                    self.ctl.stats.skipped.clear()
+                else:
+                    self.ctl.stats.skipped.pop(req, None)
 
     # -- own inventory crafting
 
@@ -1201,6 +1292,8 @@ class Bot:
                 self._dbg(f"{key}_searched")
                 if self._slot_snapshot().std() < 14:   # flat = empty slot, nothing found
                     print(f"  ! {r['name']}: no blueprint found for '{r['search']}'")
+                    if self.ctl and self.ctl.stats:
+                        self.ctl.stats.record("you", r["name"], False, "no blueprint found")
                     failed += 1
                     if progress is not None:
                         progress["failed"] += 1
@@ -1220,6 +1313,8 @@ class Bot:
                 time.sleep(0.5)
                 self._dbg(f"{key}_after_A")
                 print(f"  {r['name']}: queued")
+                if self.ctl and self.ctl.stats:
+                    self.ctl.stats.record("you", r["name"], True)
                 if progress is not None:
                     progress["done"] += 1
                     progress["visited"] += 1
@@ -1506,6 +1601,8 @@ def run_loop(cfg, stations, here, ctl):
     def failed(why):
         nonlocal failures
         failures += 1
+        if ctl.stats:
+            ctl.stats.error(why)
         print(f"  ! {why} ({failures}/{limit} in a row)")
         save_fail_shot(why)
         bot.recover()
@@ -1547,6 +1644,13 @@ def run_loop(cfg, stations, here, ctl):
                 print(f"  {st['name']} done in {time.time() - t0:.0f}s: "
                       f"{bot.last_attempted - bad}/{len(targets)} crafted"
                       + (f" ({skipped} skipped)" if skipped else ""))
+                if ctl.on_station:
+                    try:
+                        ctl.on_station({"station": st["name"], "bed": bed, "total": len(targets),
+                                        "crafted": bot.last_attempted - bad, "missed": bad,
+                                        "skipped": skipped, "reasons": dict(bot.last_reasons)})
+                    except Exception as e:
+                        print(f"  ! station hook failed: {e!r}")
                 if bot.last_attempted and bad == bot.last_attempted:
                     failed(f"nothing on {bed} could be opened")
                 else:
@@ -1555,6 +1659,8 @@ def run_loop(cfg, stations, here, ctl):
                 bed = None
                 if pos == 0:
                     cycles += 1
+                    if ctl.stats:
+                        ctl.stats.end_cycle()
                     mins = cfg["cycle_wait_minutes"]
                     ctl.next_run = time.time() + mins * 60
                     nxt = time.strftime('%H:%M', time.localtime(ctl.next_run))
@@ -1607,6 +1713,8 @@ def run_inventory_loop(cfg, ctl):
                 continue
             except StepFailed as e:
                 fails += 1
+                if ctl.stats:
+                    ctl.stats.error(str(e))
                 print(f"  ! {e} ({fails}/{limit} in a row)")
                 bot.close_own_inventory()
                 if fails >= limit:
@@ -1614,6 +1722,8 @@ def run_inventory_loop(cfg, ctl):
                               resume_after_s=cfg["timing"].get("auto_resume_min", 0) * 60)
                     fails = 0
             rounds += 1
+            if ctl.stats:
+                ctl.stats.end_cycle()
             mins = ic["wait_minutes"]
             ctl.next_run = time.time() + mins * 60
             ctl.status = f"waiting (round {rounds} done)"

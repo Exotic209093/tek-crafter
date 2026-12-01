@@ -1198,7 +1198,7 @@
           "name": "Gunpowder",
           "pull_amount": "1000",
           "presses": 10,
-          "enabled": false,
+          "enabled": true,
           "slot": [
             1568,
             372
@@ -1212,7 +1212,7 @@
           ],
           "pull_amount": "1000",
           "presses": 10,
-          "enabled": true
+          "enabled": false
         },
         {
           "name": "Cementing Paste",
@@ -1223,6 +1223,13 @@
           "pull_amount": "1000",
           "presses": 10,
           "enabled": false
+        },
+        {
+          "name": "Custom",
+          "pull_amount": "1000",
+          "presses": 10,
+          "enabled": false,
+          "search": ""
         }
       ]
     },
@@ -1435,7 +1442,11 @@
     "orient_min_conf": 1.2,
     "cooldown_retry_s": 30,
     "cooldown_give_up_min": 15,
-    "max_consecutive_failures": 4
+    "max_consecutive_failures": 4,
+    "refocus_idle_s": 60,
+    "auto_resume_min": 5,
+    "skip_after_fails": 3,
+    "skip_minutes": 60
   },
   "app": {
     "start_key": 120,

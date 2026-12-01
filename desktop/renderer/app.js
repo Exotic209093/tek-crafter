@@ -236,6 +236,7 @@ function renderAll() {
   const ov = $("#f-overlay");
   ov.checked = cfg.app.overlay !== false;
   ov.onchange = () => { cfg.app.overlay = ov.checked; save(); };
+  bindText("#f-ntfy", () => cfg.app.ntfy_topic || "", (v) => cfg.app.ntfy_topic = v);
   const job = cfg.app.last_job || "loop";
   $$("input[name=job]").forEach((r) => {
     r.checked = r.value === job;
@@ -256,6 +257,11 @@ $("#btn-go").onclick = () => {
   tek.win("hide");                             // the bot needs ARK focused
 };
 $("#btn-stop").onclick = () => tek.send({ cmd: "stop" });
+// save() is debounced: flush a just-typed topic before testing it
+$("#btn-ntfy-test").onclick = () => {
+  if (cfg && !status.running) { clearTimeout(saveTimer); tek.send({ cmd: "save", config: { app: cfg.app } }); }
+  tek.send({ cmd: "test_notify" });
+};
 $("#btn-cal").onclick = () => calBed && tek.send({ cmd: "calibrate", bed: calBed });
 for (const [id, which] of [["#k-panel", "panel_key"], ["#k-start", "start_key"], ["#k-stop", "stop_key"]]) {
   $(id).onclick = () => {

@@ -34,9 +34,11 @@ import argparse
 import ctypes
 import ctypes.wintypes as wt
 import json
+import re
 import sys
 import threading
 import time
+from typing import Callable
 from pathlib import Path
 
 import numpy as np
@@ -203,6 +205,8 @@ DEFAULT_CONFIG = {
         "max_consecutive_failures": 4,
         "refocus_idle_s": 60,            # ARK lost focus and no user input this long: bring it back (0 = off)
         "auto_resume_min": 5,            # paused after failures and no user input this long: retry (0 = off)
+        "skip_after_fails": 3,           # a target failing this many visits in a row gets skipped... (0 = never)
+        "skip_minutes": 60,              # ...for this long, then tried again
     },
 }
 
@@ -359,6 +363,16 @@ class _LastInput(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
 
 
+def game_hung(title):
+    """ARK's window (exact title) exists but has stopped processing messages
+    for 5 s+ (Windows' "Not Responding"); inputs sent now go nowhere."""
+    hwnd = user32.FindWindowW(None, title)
+    return bool(hwnd and user32.IsHungAppWindow(hwnd))
+
+
+FREEZE_RESET_S = 20   # a hang this long leaves camera/UI state unknown: redo the step
+
+
 def idle_seconds():
     """Seconds since the last keyboard/mouse input. Only meaningful while
     the bot itself isn't sending input (waiting or paused)."""
@@ -386,6 +400,46 @@ def focus_window(title):
     if attached:
         user32.AttachThreadInput(me, fg_thread, False)
     return True
+
+
+FAIL_DIR = Path(__file__).with_name("shots") / "fail"
+AIM_PATH = Path(__file__).with_name("aim_offsets.json")
+
+
+def save_fail_shot(tag, keep=50):
+    """Screenshot the moment a step failed (shots/fail/, newest `keep` kept)."""
+    try:
+        FAIL_DIR.mkdir(parents=True, exist_ok=True)
+        slug = re.sub(r"[^\w#-]+", "_", tag).strip("_")[:60]
+        ImageGrab.grab().convert("RGB").save(
+            FAIL_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}_{slug}.jpg", quality=80)
+        for old in sorted(FAIL_DIR.glob("*.jpg"))[:-keep]:
+            old.unlink()
+    except OSError:
+        pass
+
+
+def load_aim_offsets():
+    """Learned yaw corrections {bed: {target name: counts}} on top of the
+    calibrated aims in the config (kept separate so the app's config saves
+    can't race with them)."""
+    try:
+        return json.loads(AIM_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_aim_offsets(offsets):
+    tmp = AIM_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(offsets, indent=2))
+    tmp.replace(AIM_PATH)
+
+
+def clear_aim_offsets(bed):
+    """A recalibrated bed starts from its new aims."""
+    offsets = load_aim_offsets()
+    if offsets.pop(bed, None) is not None:
+        save_aim_offsets(offsets)
 
 
 def beep():
@@ -643,6 +697,7 @@ class Control:
         self.unattended = False
         self.refocus_idle_s = 0
         self._lost_focus = False
+        self.on_alert: "Callable[[str, str], object] | None" = None   # phone alert hook (bot_server)
         if hotkeys:
             threading.Thread(target=self._poll, daemon=True).start()
 
@@ -664,6 +719,12 @@ class Control:
             print(f"   Retrying by itself after {resume_after_s / 60:g} min with no keyboard/mouse input.")
         beep()
         self.paused = True
+        if self.on_alert:
+            try:
+                self.on_alert("Tek Crafter paused", why + (
+                    f" - retrying after {resume_after_s / 60:g} min idle" if resume_after_s else ""))
+            except Exception:
+                pass
         if resume_after_s:
             threading.Thread(target=self._auto_resume, args=(resume_after_s,), daemon=True).start()
 
@@ -682,9 +743,29 @@ class Control:
     def check(self):
         warned = False
         last_try = 0.0
+        hung_since = 0.0
+        status_before = self.status
         while True:
             if self.stopped:
                 raise Stop()
+            # A frozen ARK swallows every click: hold instead of failing step after
+            # step into a pause (01 Dec 2026: 15 min of "nothing to open there").
+            if not self.paused and game_hung(self.title):
+                if not hung_since:
+                    hung_since = time.time()
+                    status_before = self.status
+                elif time.time() - hung_since >= FREEZE_RESET_S and self.status != "ARK frozen":
+                    print("  ARK is not responding; holding until it recovers")
+                    self.status = "ARK frozen"
+                    self._lost_focus = True   # FocusLost once it's back: redo the step
+                time.sleep(0.5)
+                continue
+            if hung_since:
+                held = time.time() - hung_since
+                hung_since = 0.0
+                if held >= FREEZE_RESET_S:
+                    print(f"  ARK responding again after {held:.0f}s")
+                    self.status = status_before
             focused = game_focused(self.title)
             if not self.paused and focused:
                 if self._lost_focus and self.unattended:
@@ -738,6 +819,12 @@ class Bot:
         # (re-anchor by looking straight down before the next aim).
         self.yaw = 0
         self.pitch = None
+        self.bed = None              # bed whose targets craft_area is working (for learned aims)
+        self.aim_offsets = load_aim_offsets()
+        self._aim_pending = {}       # (bed, target) -> offset seen once, learned when seen twice
+        self.fail_streak = {}        # (bed, target) -> visits failed in a row
+        self.skip_until = {}         # (bed, target) -> epoch seconds
+        self.last_attempted = 0      # targets craft_area actually tried (not skipped)
 
     def seen(self, name):
         return on_screen(self.cfg, name)
@@ -815,7 +902,7 @@ class Bot:
 
     # -- benches
 
-    def open_bench(self):
+    def open_bench(self, layout=None):
         if self.seen("bench_open"):
             return True
         tap(self.keys["access"])
@@ -825,7 +912,15 @@ class Bot:
             return True
         # A very late open still counts: if it pops up now, use it rather than
         # turning the camera (mouse moves would go to the inventory cursor).
-        return self.ctl.wait_for(lambda: self.seen("bench_open"), 1.5)
+        if self.ctl.wait_for(lambda: self.seen("bench_open"), 1.5):
+            return True
+        # The world prompt still showing means no UI opened at all (an open
+        # inventory hides it), so the press was dropped: one more is safe.
+        if layout and not self.seen("bench_open") and self.prompt_visible(layout):
+            print("    F didn't register; pressing again")
+            tap(self.keys["access"])
+            return self.ctl.wait_for(lambda: self.seen("bench_open"), self.t["bench_open_timeout_s"])
+        return False
 
     def close_bench(self):
         for i in range(4):
@@ -874,15 +969,37 @@ class Bot:
         return find_text_line(img, pr["template"], pr["kind"], box, origin=box[:2]) >= pr["min"]
 
     def find_target(self, bench, layout):
-        """Aim at a target; if its prompt isn't there, nudge left/right a
-        little (small drift) before giving up. Never presses anything."""
+        """Aim at a target (calibrated yaw + learned correction); if its prompt
+        isn't there, nudge left/right a little (small drift) before giving up.
+        Never presses anything."""
+        learned = self.aim_offsets.get(self.bed, {}).get(bench["name"], 0) if self.bed else 0
         for d in [0] + [s * n for n in self.look["nudges"] for s in (1, -1)]:
-            self.aim(bench["yaw"] + d, bench["pitch"])
+            self.aim(bench["yaw"] + learned + d, bench["pitch"])
             if self.ctl.wait_for(lambda: self.prompt_visible(layout), 0.5):
                 if d:
                     print(f"    {bench['name']}: found {d:+d} counts off")
+                    self._learn_aim(bench["name"], learned + d)
                 return True
         return False
+
+    def _learn_aim(self, name, offset):
+        """Keep a correction once the same one is needed on two visits in a
+        row (one odd find, e.g. a neighbour's prompt, doesn't stick)."""
+        if not self.bed:
+            return
+        cap = 2 * max(self.look["nudges"])
+        offset = max(-cap, min(cap, offset))
+        key = (self.bed, name)
+        if self._aim_pending.get(key) != offset:
+            self._aim_pending[key] = offset
+            return
+        self._aim_pending.pop(key, None)
+        self.aim_offsets.setdefault(self.bed, {})[name] = offset
+        try:
+            save_aim_offsets(self.aim_offsets)
+        except OSError:
+            pass
+        print(f"    {name}: aim corrected by {offset:+d} counts from now on")
 
     def craft_bench(self, bench, layout):
         """Queue crafts on one target (chem bench / fabricator).
@@ -890,7 +1007,7 @@ class Bot:
         t0 = time.time()
         if not self.find_target(bench, layout):
             raise StepFailed(f"{bench['name']}: nothing to open there")
-        if not self.open_bench():
+        if not self.open_bench(layout):
             raise StepFailed(f"{bench['name']}: inventory never opened")
         try:
             ready = layout.get("ready_check")
@@ -957,34 +1074,57 @@ class Bot:
             time.sleep(self.t["craft_press_gap_s"])
         return True
 
-    def craft_area(self, layout, targets, progress=None):
+    def craft_area(self, layout, targets, progress=None, bed=None):
         """Run every enabled target (each gets one retry). Assumes we just
-        spawned on the bed these targets were calibrated for.
-        Returns how many failed."""
+        spawned on `bed`, the bed these targets were calibrated for.
+        A target that fails skip_after_fails visits in a row is skipped for
+        skip_minutes. Returns how many failed; self.last_attempted counts
+        the targets actually tried."""
         self.yaw, self.pitch = 0, None
+        self.bed = bed
         targets = [t for t in targets if t.get("enabled", True)]
-        failed = 0
+        skip_after = self.t.get("skip_after_fails", 0)
+        failed = attempted = 0
         for i, bench in enumerate(targets):
             if self.ctl:
                 self.ctl.status = f"{bench['name']} ({i + 1}/{len(targets)})"
             if progress is not None:
                 progress["current"] = bench["name"]
+            key = (bed, bench["name"])
+            if self.skip_until.get(key, 0) > time.time():
+                if progress is not None:
+                    progress["visited"] += 1
+                continue
+            attempted += 1
             for attempt in (1, 2):
                 try:
                     self.craft_bench(bench, layout)
                     if progress is not None:
                         progress["done"] += 1
+                    self.fail_streak.pop(key, None)
                     break
                 except StepFailed as e:
                     print(f"  ! {e} (attempt {attempt})")
+                    save_fail_shot(f"{e} a{attempt}")
                     self.recover()
                     if attempt == 2:
                         failed += 1
                         if progress is not None:
                             progress["failed"] += 1
+                        streak = self.fail_streak.get(key, 0) + 1
+                        self.fail_streak[key] = streak
+                        if skip_after and streak >= skip_after:
+                            mins = self.t.get("skip_minutes", 60)
+                            self.skip_until[key] = time.time() + mins * 60
+                            # one more miss after the break skips it again straight away
+                            self.fail_streak[key] = skip_after - 1
+                            back = time.strftime("%H:%M", time.localtime(self.skip_until[key]))
+                            print(f"  {bench['name']}: failed {streak} visits in a row; "
+                                  f"skipping it until {back}")
             if progress is not None:
                 progress["visited"] += 1
         self.face_home()
+        self.last_attempted = attempted
         return failed
 
     # -- own inventory crafting
@@ -1367,6 +1507,7 @@ def run_loop(cfg, stations, here, ctl):
         nonlocal failures
         failures += 1
         print(f"  ! {why} ({failures}/{limit} in a row)")
+        save_fail_shot(why)
         bot.recover()
         if failures >= limit:
             ctl.pause(f"{failures} failures in a row; last: {why}",
@@ -1401,10 +1542,12 @@ def run_loop(cfg, stations, here, ctl):
                                 "total": len(targets), "cycle": cycles + 1}
                 print(f"[{time.strftime('%H:%M:%S')}] {st['name']} on {bed} ({len(targets)} targets)")
                 t0 = time.time()
-                bad = bot.craft_area(layout, targets, ctl.progress)
+                bad = bot.craft_area(layout, targets, ctl.progress, bed=bed)
+                skipped = len(targets) - bot.last_attempted
                 print(f"  {st['name']} done in {time.time() - t0:.0f}s: "
-                      f"{len(targets) - bad}/{len(targets)} crafted")
-                if targets and bad == len(targets):
+                      f"{bot.last_attempted - bad}/{len(targets)} crafted"
+                      + (f" ({skipped} skipped)" if skipped else ""))
+                if bot.last_attempted and bad == bot.last_attempted:
                     failed(f"nothing on {bed} could be opened")
                 else:
                     failures = 0
@@ -1517,7 +1660,7 @@ def main():
             if not args.here:
                 b.travel_to(args.bed)
             prog = {"done": 0, "failed": 0, "visited": 0, "current": ""}
-            b.craft_area(layout, entry["targets"], prog)
+            b.craft_area(layout, entry["targets"], prog, bed=args.bed)
             print(f"{args.bed}: {prog['done']}/{len(entry['targets'])} crafted")
         _one_shot(cfg, one, args.now)
     elif args.cmd == "test-travel":

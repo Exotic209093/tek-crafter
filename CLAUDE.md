@@ -21,6 +21,17 @@ See README.md for layout. Facts that aren't obvious from the code:
   it's back and the loop closes UI and respawns at the station; after `refocus_idle_s` without user
   input it restores ARK itself, and failure pauses auto-resume after `auto_resume_min` idle. Any
   window popping up overnight (scheduled tasks!) used to wreck the run this way.
+- Learned aim corrections live in `aim_offsets.json` ({bed: {target: yaw counts}}, applied on top of
+  the config's calibrated aims, kept after the same nudge is needed twice; cleared when a bed is
+  recalibrated). Targets failing `skip_after_fails` visits in a row are skipped `skip_minutes`.
+  Failure screenshots: `shots/fail/` (newest 50).
+- Phone alerts go to ntfy.sh (pause, crash, ARK hung 3 min, ARK window gone). The topic is in the
+  git-ignored `ark_chem_local.json`, never in `ark_chem_config.json`: the GitHub repo is public and
+  anyone with the topic can read the alerts.
+- ARK froze mid-run on 1 Dec 2026 while SteelSeries GG's Moments recorder (`SteelSeriesCaptureSvc.exe`,
+  hooks the game's rendering) sat at 14.8 GB and kept growing. The backend now closes it at bot start
+  and every minute (`app.kill_capture`, default on; logged to the health log). While ARK's window is
+  hung, `Control.check()` holds instead of sending input; a hang of 20 s+ raises `FocusLost` on recovery.
 - Inventory crafting is still unverified in game (`shots/inv_debug/` holds per-step screenshots).
 
 ## Verify

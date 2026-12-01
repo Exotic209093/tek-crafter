@@ -14,3 +14,8 @@ shots/*
 !shots/cblistfull.png
 !shots/map.png
 !shots/t3.png
+
+# machine-local settings (phone alert topic: anyone who knows it can read the alerts)
+ark_chem_local.json
+aim_offsets.json
+aim_offsets.tmp

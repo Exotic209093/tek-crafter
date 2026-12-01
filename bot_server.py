@@ -19,11 +19,14 @@ they fire while ARK has focus. --no-hotkeys disables that (for testing).
 import copy
 import ctypes
 import json
+import re
+import secrets
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +38,7 @@ kernel32 = ctypes.windll.kernel32
 _out = sys.__stdout__
 _out_lock = threading.Lock()
 LOG_DIR = HERE / "logs"
+LOCAL_PATH = HERE / "ark_chem_local.json"   # git-ignored machine-local settings
 
 
 def emit(obj):
@@ -52,6 +56,33 @@ def log_to_file(name, line):
             f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
     except OSError:
         pass
+
+
+_last_alert = {}
+
+
+def notify(cfg, key, title, message, priority="high", tags="warning"):
+    """Phone push via ntfy.sh to cfg app.ntfy_topic (subscribe to the topic in
+    the ntfy app). Same `key` at most every 30 min. Sent in the background."""
+    topic = (cfg.get("app", {}).get("ntfy_topic") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
+        return False
+    now = time.time()
+    if key and now - _last_alert.get(key, 0) < 1800:
+        return False
+    _last_alert[key] = now
+
+    def send():
+        try:
+            req = urllib.request.Request(
+                f"https://ntfy.sh/{topic}", data=message.encode("utf-8"),
+                headers={"Title": title.encode("ascii", "replace").decode(),
+                         "Priority": priority, "Tags": tags})
+            urllib.request.urlopen(req, timeout=15).read()
+        except Exception as e:
+            print(f"! phone alert failed: {e}")
+    threading.Thread(target=send, daemon=True).start()
+    return True
 
 
 class LogWriter:
@@ -149,6 +180,29 @@ def health_line(title):
     return " ".join(parts)
 
 
+CAPTURE_EXE = "SteelSeriesCaptureSvc.exe"   # SteelSeries GG Moments recorder
+
+
+def kill_capture():
+    """End SteelSeries GG's Moments recorder if it's running. It hooks ARK's
+    rendering; on 01 Dec 2026 it sat at 14.8 GB and grew ~1 GB/min while ARK
+    froze mid-run. Returns a log line when it killed it, else None."""
+    flags = subprocess.CREATE_NO_WINDOW   # a console flash would steal ARK's focus
+    try:
+        found = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {CAPTURE_EXE}", "/FO", "CSV", "/NH"],
+                               capture_output=True, text=True, timeout=15, creationflags=flags).stdout
+        if CAPTURE_EXE.lower() not in found.lower():
+            return None
+        mem = found.strip().splitlines()[0].rsplit('","', 1)[-1].strip('"')
+        r = subprocess.run(["taskkill", "/F", "/IM", CAPTURE_EXE],
+                           capture_output=True, text=True, timeout=15, creationflags=flags)
+        if r.returncode == 0:
+            return f"closed {CAPTURE_EXE} (was using {mem})"
+        return f"! could not close {CAPTURE_EXE}: {(r.stderr or r.stdout).strip()}"
+    except Exception as e:
+        return f"! could not check {CAPTURE_EXE}: {e!r}"
+
+
 def is_down(vk):
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
@@ -161,6 +215,17 @@ class Server:
         app.setdefault("stop_key", 0x79)
         app.setdefault("overlay", True)
         app.setdefault("panel_key", 0x2D)   # Insert: open/close the in-game panel
+        app.setdefault("kill_capture", True)   # close SteelSeries Moments (see kill_capture)
+        # The phone alert topic lives in the git-ignored local file, never in the
+        # (committed) config: anyone who knows the topic can read the alerts.
+        local = self.read_local()
+        app["ntfy_topic"] = local.get("ntfy_topic") or app.get("ntfy_topic") or ""
+        if not app["ntfy_topic"]:
+            app["ntfy_topic"] = "tek-crafter-" + secrets.token_hex(6)   # random: unguessable
+        if local.get("ntfy_topic") != app["ntfy_topic"]:
+            self.write_config()
+        self._hung_min = 0
+        self._gone_min = 0
         self.ctl = None
         self.worker = None
         self.job = None
@@ -180,7 +245,19 @@ class Server:
         if eng.CONFIG_PATH.exists():
             disk = json.loads(eng.CONFIG_PATH.read_text())
             self.cfg["bed_targets"] = disk.get("bed_targets", self.cfg.get("bed_targets", {}))
-        eng.CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        shared = dict(self.cfg, app={k: v for k, v in self.cfg["app"].items() if k != "ntfy_topic"})
+        eng.CONFIG_PATH.write_text(json.dumps(shared, indent=2))
+        local = self.read_local()
+        if local.get("ntfy_topic") != self.cfg["app"].get("ntfy_topic", ""):
+            local["ntfy_topic"] = self.cfg["app"].get("ntfy_topic", "")
+            LOCAL_PATH.write_text(json.dumps(local, indent=2))
+
+    @staticmethod
+    def read_local():
+        try:
+            return json.loads(LOCAL_PATH.read_text())
+        except (OSError, ValueError):
+            return {}
 
     def send_state(self):
         emit({"ev": "state", "config": self.cfg, "running": self.running(),
@@ -212,6 +289,12 @@ class Server:
             self.calibrate(msg["bed"])
         elif cmd == "focus_game":
             self.focus_game()
+        elif cmd == "test_notify":
+            if notify(self.cfg, None, "Tek Crafter", "Phone alerts work.", priority="default",
+                      tags="white_check_mark"):
+                print(f"test alert sent to ntfy topic {self.cfg['app']['ntfy_topic']}")
+            else:
+                print("! set a phone alert topic first (letters, digits, - and _)")
         elif cmd == "capture_key":
             if self.running():
                 print("! stop the bot before changing hotkeys")
@@ -226,6 +309,8 @@ class Server:
         cfg = copy.deepcopy(self.cfg)
         self.ctl = eng.Control(cfg["window_title"], paused=False, hotkeys=False)
         ctl = self.ctl
+        ctl.on_alert = lambda title, msg: notify(self.cfg, "pause", title, msg)
+        threading.Thread(target=self.close_capture, daemon=True).start()
         if job == "inventory":
             target = lambda: eng.run_inventory_loop(cfg, ctl)  # noqa: E731
         else:
@@ -239,7 +324,9 @@ class Server:
             try:
                 target()
             except Exception:
-                print("CRASHED:\n" + traceback.format_exc())
+                tb = traceback.format_exc()
+                print("CRASHED:\n" + tb)
+                notify(self.cfg, "crash", "Tek Crafter crashed", tb.strip().splitlines()[-1], tags="rotating_light")
         self.job = job
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
@@ -299,6 +386,8 @@ class Server:
             proc.wait()
             disk = json.loads(eng.CONFIG_PATH.read_text())
             self.cfg["bed_targets"] = disk.get("bed_targets", {})
+            if proc.returncode == 0:
+                eng.clear_aim_offsets(bed)   # new aims: drop corrections learned on the old ones
             print("calibration finished")
             self.send_state()
         threading.Thread(target=pump, args=(self.calib,), daemon=True).start()
@@ -399,9 +488,34 @@ class Server:
                     c = self.ctl
                     line += f" bot_status={'paused' if c.paused else c.status!r}"
                 log_to_file("health", line)
+                self._watch_game(line)
+                self.close_capture()
             except Exception as e:
                 log_to_file("health", f"error: {e!r}")
             time.sleep(60)
+
+    def close_capture(self):
+        if not self.cfg["app"].get("kill_capture", True):
+            return
+        msg = kill_capture()
+        if msg:
+            print(msg)
+            log_to_file("health", msg)
+
+    def _watch_game(self, line):
+        """Phone alert when ARK stays frozen (3 min) or its window vanishes
+        (2 min) while the bot is running."""
+        if not self.running():
+            self._hung_min = self._gone_min = 0
+            return
+        self._hung_min = self._hung_min + 1 if "hung=True" in line else 0
+        self._gone_min = self._gone_min + 1 if "ARK[no window]" in line else 0
+        if self._hung_min == 3:
+            notify(self.cfg, "hung", "ARK is frozen",
+                   "ARK has not responded for 3 minutes; the bot can't continue.", tags="snowflake")
+        if self._gone_min == 2:
+            notify(self.cfg, "gone", "ARK closed",
+                   "The ARK window is gone - the game probably crashed.", tags="skull")
 
     def serve(self):
         if self.hotkeys:

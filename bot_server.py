@@ -8,8 +8,11 @@ commands  {"cmd": "state"}                         -> state event
           {"cmd": "toggle"}  {"cmd": "stop"}
           {"cmd": "calibrate", "bed": BED}
           {"cmd": "capture_key", "which": "start_key"|"stop_key"}
+          {"cmd": "unskip", "key": "BED|TARGET"|"*"}   retry skipped targets now
+          {"cmd": "open_folder", "which": "logs"|"fails"}
 events    {"ev": "state", "config": {...}, "running": bool}
           {"ev": "status", ...}   (5x a second)
+          {"ev": "stats", ...}    (RunStats.snapshot(), once a second; last run when idle)
           {"ev": "log", "line": str}
           {"ev": "key", "which": ..., "vk": int, "name": str}
 
@@ -19,6 +22,7 @@ they fire while ARK has focus. --no-hotkeys disables that (for testing).
 import copy
 import ctypes
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -39,6 +43,8 @@ _out = sys.__stdout__
 _out_lock = threading.Lock()
 LOG_DIR = HERE / "logs"
 LOCAL_PATH = HERE / "ark_chem_local.json"   # git-ignored machine-local settings
+LAST_RUN = LOG_DIR / "last_run.json"        # stats of the most recent run, for the Stats tab
+FOLDERS = {"logs": LOG_DIR, "fails": HERE / "shots" / "fail"}
 
 
 def emit(obj):
@@ -216,6 +222,7 @@ class Server:
         app.setdefault("overlay", True)
         app.setdefault("panel_key", 0x2D)   # Insert: open/close the in-game panel
         app.setdefault("kill_capture", True)   # close SteelSeries Moments (see kill_capture)
+        app.setdefault("alert_missed", 5)      # phone alert when a station pass misses this many (0 = off)
         # The phone alert topic lives in the git-ignored local file, never in the
         # (committed) config: anyone who knows the topic can read the alerts.
         local = self.read_local()
@@ -232,6 +239,10 @@ class Server:
         self.calib = None
         self.capturing = None
         self.hotkeys = hotkeys
+        try:
+            self.last_stats = json.loads(LAST_RUN.read_text())
+        except (OSError, ValueError):
+            self.last_stats = None
 
     # ------------------------------------------------------------ helpers
     def running(self):
@@ -295,6 +306,17 @@ class Server:
                 print(f"test alert sent to ntfy topic {self.cfg['app']['ntfy_topic']}")
             else:
                 print("! set a phone alert topic first (letters, digits, - and _)")
+        elif cmd == "unskip":
+            if self.running():
+                key = msg.get("key") or "*"
+                self.ctl.unskip.add(key)
+                print("skipped benches are retried at the next visit" if key == "*"
+                      else f"{key.split('|', 1)[-1]}: retried at the next visit")
+        elif cmd == "open_folder":
+            d = FOLDERS.get(msg.get("which"))
+            if d:
+                d.mkdir(parents=True, exist_ok=True)
+                os.startfile(d)
         elif cmd == "capture_key":
             if self.running():
                 print("! stop the bot before changing hotkeys")
@@ -310,6 +332,8 @@ class Server:
         self.ctl = eng.Control(cfg["window_title"], paused=False, hotkeys=False)
         ctl = self.ctl
         ctl.on_alert = lambda title, msg: notify(self.cfg, "pause", title, msg)
+        ctl.on_station = self.station_alert
+        ctl.stats = eng.RunStats(job)
         threading.Thread(target=self.close_capture, daemon=True).start()
         if job == "inventory":
             target = lambda: eng.run_inventory_loop(cfg, ctl)  # noqa: E731
@@ -327,10 +351,36 @@ class Server:
                 tb = traceback.format_exc()
                 print("CRASHED:\n" + tb)
                 notify(self.cfg, "crash", "Tek Crafter crashed", tb.strip().splitlines()[-1], tags="rotating_light")
+            finally:
+                self.save_last_run(ctl.stats)
         self.job = job
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
         print(f"[started {job} {time.strftime('%H:%M:%S')}] switch to ARK - the bot waits until ARK is focused")
+
+    def save_last_run(self, stats):
+        stats.ended = time.time()
+        self.last_stats = stats.snapshot()
+        try:
+            LOG_DIR.mkdir(exist_ok=True)
+            LAST_RUN.write_text(json.dumps(self.last_stats))
+        except OSError:
+            pass
+        emit({"ev": "stats", **self.last_stats})
+
+    def station_alert(self, r):
+        """Phone alert when one station pass missed alert_missed+ targets
+        (each station at most every 30 min, see notify)."""
+        need = int(self.cfg["app"].get("alert_missed", 5) or 0)
+        if not need or r["missed"] < need:
+            return
+        why = ", ".join(f"{k} x{v}" for k, v in sorted(r["reasons"].items(), key=lambda kv: -kv[1]))
+        msg = f"{r['bed']}: {r['missed']} of {r['total']} missed ({why})."
+        if r["skipped"]:
+            msg += f" {r['skipped']} skipped after repeated failures."
+        if "no recipe could be crafted" in r["reasons"]:
+            msg += " Check the recipes are ticked and show on the benches."
+        notify(self.cfg, f"station-{r['station']}", f"{r['station']} is missing benches", msg, tags="warning")
 
     def toggle(self):
         if not self.running():
@@ -468,15 +518,26 @@ class Server:
 
     # ------------------------------------------------------------ status
     def status_loop(self):
+        tick = 0
         while True:
             st = {"ev": "status", "running": self.running(), "calibrating": self.calibrating(),
                   "job": self.job}
+            s = self.ctl.stats if self.running() else None
             if self.running():
                 c = self.ctl
                 st.update(paused=c.paused, stopping=c.stopped, status=c.status,
                           progress=c.progress, next_run=c.next_run,
                           focused=c.title.lower() in eng.window_title().lower())
+            if s:
+                snap = s.snapshot()
+                st["run"] = {k: snap[k] for k in ("started", "crafted", "missed", "cycles", "last_error")}
+                st["run"]["skipped"] = len(snap["skipped"])
             emit(st)
+            if s and tick % 5 == 0:
+                emit({"ev": "stats", **snap})
+            elif not s and tick % 25 == 0 and self.last_stats:
+                emit({"ev": "stats", **self.last_stats})
+            tick += 1
             time.sleep(0.2)
 
     def health_loop(self):

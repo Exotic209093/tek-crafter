@@ -20,7 +20,8 @@ Safety: keys that could do damage only fire when the screen proves it's safe:
 
 Errors: a failed step is retried. After `max_consecutive_failures` failures in
 a row (lag spike, disconnect, someone moved you) the bot beeps and pauses;
-fix things in game and press F9 to resume.
+fix things in game and press F9 to resume. Kicked or disconnected (spotted by
+reading the screen): it clicks JOIN LAST PLAYED SESSION and carries on.
 
 Commands:
   python ark_chem.py run [--beds CB1 CB2] [--here] [--wait MIN] [--now]
@@ -35,7 +36,9 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -144,6 +147,8 @@ DEFAULT_CONFIG = {
     },
     # Screen positions for a 1920x1080 window.
     "ui": {
+        # chat box (bottom left): OCR ignores it when looking for kick messages
+        "chat_area": [0, 760, 700, 1080],
         "bed_filter": [430, 978],   # BED FILTER text box on the map
         "bed_icon": [651, 440],     # the base's bed icon on the map
         "bed_travel": [746, 976],   # TRAVEL TO button
@@ -207,6 +212,12 @@ DEFAULT_CONFIG = {
         "auto_resume_min": 5,            # paused after failures and no user input this long: retry (0 = off)
         "skip_after_fails": 3,           # a target failing this many visits in a row gets skipped... (0 = never)
         "skip_minutes": 60,              # ...for this long, then tried again
+        # Kicked (idle timer) or disconnected: spotted by reading the screen
+        # (OCR) every kick_check_s while waiting and after a failed step, then
+        # the bot clicks JOIN LAST PLAYED SESSION and respawns at the station.
+        "kick_check_s": 60,              # 0 = never check, never rejoin
+        "rejoin_retry_s": 30,            # between join attempts (server full, timed out)
+        "rejoin_give_up_min": 20,        # then pause (auto-resume retries)
     },
 }
 
@@ -663,6 +674,100 @@ def screen_brightness():
     return float(np.asarray(img).mean())
 
 
+# ----------------------------------------------------------- screen text (OCR)
+
+OCR_SCRIPT = Path(__file__).with_name("ocr.ps1")
+
+
+def ocr_image(path):
+    """Text lines in an image file via Windows' built-in OCR (ocr.ps1, ~1.5 s):
+    [{"t": text, "x", "y", "w", "h"}]. [] if OCR isn't available."""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(OCR_SCRIPT), str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"  ! OCR failed: {e}")
+        return []
+    lines = []
+    for raw in out.stdout.splitlines():
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("t"):
+            lines.append(d)
+    return lines
+
+
+def read_screen_text():
+    """OCR the whole screen."""
+    path = Path(tempfile.gettempdir()) / "tek_crafter_ocr.png"
+    try:
+        ImageGrab.grab().convert("RGB").save(path)
+    except OSError:
+        return []
+    return ocr_image(path)
+
+
+def _norm(text):
+    """'Lost/timedout  connection!' -> 'lost timedout connection'."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+
+# Messages ARK shows when you're dropped from a server (from its localisation
+# file: "Kicked: You were idle for too long!", "Lost/timedout connection to
+# host.", ...). Matched against OCR text, so keep them short and loose.
+OFFLINE_PHRASES = ("kicked", "idle for too long", "timedout connection", "timed out connection",
+                   "connection to host", "lost connection", "was terminated", "network failure",
+                   "timed out joining", "disconnected")
+# Main menu / server browser buttons: seeing one means we're not on a server.
+JOIN_LAST = "join last played session"
+MENU_PHRASES = (JOIN_LAST, "join ark")
+DISMISS_BUTTONS = ("accept", "ok", "0k", "close", "continue", "cancel")
+
+
+def _in_area(line, area):
+    if not area:
+        return False
+    cx, cy = line["x"] + line["w"] / 2, line["y"] + line["h"] / 2
+    return area[0] <= cx <= area[2] and area[1] <= cy <= area[3]
+
+
+def classify_screen(lines, chat_area=None):
+    """('offline', text) for a kick/disconnect message, ('menu', text) for the
+    main menu or server browser, else (None, None). Lines inside chat_area
+    are ignored: players type words like "kicked" in chat."""
+    menu = None
+    for ln in lines:
+        if _in_area(ln, chat_area):
+            continue
+        t = _norm(ln["t"])
+        if any(p in t for p in OFFLINE_PHRASES):
+            return "offline", ln["t"].strip()
+        if menu is None and any(p in t for p in MENU_PHRASES):
+            menu = ln["t"].strip()
+    return ("menu", menu) if menu else (None, None)
+
+
+def find_button(lines, labels, partial=False):
+    """First line whose whole text is one of `labels` (normalised), or None.
+    partial: also accept a line that contains the label (OCR can merge a
+    button with text next to it; its centre is then only roughly right)."""
+    for label in labels:
+        for ln in lines:
+            if _norm(ln["t"]) == label:
+                return ln
+    if partial:
+        for label in labels:
+            for ln in lines:
+                if label in _norm(ln["t"]):
+                    return ln
+    return None
+
+
 # ----------------------------------------------------------- run control
 
 class Stop(Exception):
@@ -676,6 +781,11 @@ class StepFailed(Exception):
 class FocusLost(Exception):
     """ARK lost focus mid-step and got it back: the step's inputs may have gone
     elsewhere, so camera/UI state is unknown. Only raised when Control.unattended."""
+
+
+class Disconnected(Exception):
+    """ARK shows a kick/disconnect message or the main menu: we're off the
+    server. The run loops rejoin (Bot.rejoin) and respawn at the station."""
 
 
 def fail_reason(err):
@@ -697,6 +807,7 @@ class RunStats:
         self.targets = {}        # "bed|name" -> {bed, name, ok, fail, reasons{}, last_error, last_t}
         self.skipped = {}        # "bed|name" -> epoch seconds the skip ends
         self.cycle_log = []      # newest last: {n, end, crafted, missed, secs}
+        self.rejoins = 0         # times the bot got back on the server after a kick
         self.last_error = None   # (epoch, text)
         self._cycle = {"crafted": 0, "missed": 0, "t0": time.time()}
 
@@ -734,6 +845,7 @@ class RunStats:
         now = time.time()
         return {"job": self.job, "started": self.started, "ended": self.ended,
                 "cycles": self.cycles, "crafted": self.crafted, "missed": self.missed,
+                "rejoins": self.rejoins,
                 # copies: the bot thread keeps writing while this is serialised
                 "targets": [dict(t, reasons=dict(t["reasons"])) for t in list(self.targets.values())],
                 "skipped": {k: v for k, v in dict(self.skipped).items() if v > now},
@@ -759,7 +871,7 @@ class Control:
         self.unattended = False
         self.refocus_idle_s = 0
         self._lost_focus = False
-        self.on_alert: "Callable[[str, str], object] | None" = None   # phone alert hook (bot_server)
+        self.on_alert: "Callable[[str, str, str], object] | None" = None   # phone alert (title, msg, key)
         self.on_station: "Callable[[dict], object] | None" = None     # called after each station pass
         self.stats: "RunStats | None" = None
         self.unskip = set()        # "bed|name" keys (or "*") the app asked to retry now
@@ -784,14 +896,18 @@ class Control:
             print(f"   Retrying by itself after {resume_after_s / 60:g} min with no keyboard/mouse input.")
         beep()
         self.paused = True
-        if self.on_alert:
-            try:
-                self.on_alert("Tek Crafter paused", why + (
-                    f" - retrying after {resume_after_s / 60:g} min idle" if resume_after_s else ""))
-            except Exception:
-                pass
+        self.alert("Tek Crafter paused", why + (
+            f" - retrying after {resume_after_s / 60:g} min idle" if resume_after_s else ""))
         if resume_after_s:
             threading.Thread(target=self._auto_resume, args=(resume_after_s,), daemon=True).start()
+
+    def alert(self, title, msg, key="pause"):
+        """Phone alert via the app (same key at most every 30 min)."""
+        if self.on_alert:
+            try:
+                self.on_alert(title, msg, key)
+            except Exception:
+                pass
 
     def _auto_resume(self, after_s):
         # Ends as soon as anyone resumes; a later manual pause has no timer.
@@ -1177,6 +1293,8 @@ class Bot:
                     print(f"  ! {e} (attempt {attempt})")
                     save_fail_shot(f"{e} a{attempt}")
                     self.recover()
+                    if attempt == 1 and self.ctl:
+                        self.check_server()   # kicked mid-station: don't log misses for every bench
                     if attempt == 2:
                         failed += 1
                         why = fail_reason(e)
@@ -1453,6 +1571,93 @@ class Bot:
             self.ctl.wait_for(lambda: not self.seen("map_open"), self.t["close_timeout_s"])
             self.ctl.sleep(self.t["cooldown_retry_s"])
 
+    # -- server connection
+
+    def off_server(self):
+        """Why we're off the server (the kick/disconnect message, or the main
+        menu button seen), else None. Reads the screen with OCR (~1.5 s).
+        Always None when kick_check_s is 0."""
+        if not self.t.get("kick_check_s", 60):
+            return None
+        kind, text = classify_screen(read_screen_text(), self.ui.get("chat_area"))
+        if kind == "menu":
+            return f"main menu ({text})"
+        return text
+
+    def check_server(self):
+        why = self.off_server()
+        if why:
+            raise Disconnected(why)
+
+    def wait(self, seconds):
+        """ctl.sleep that also checks every kick_check_s that we're still on
+        the server: an idle kick most likely lands while waiting."""
+        every = self.t.get("kick_check_s", 60)
+        end = time.time() + seconds
+        while (left := end - time.time()) > 0:
+            self.ctl.sleep(min(left, every) if every else left)
+            if every:
+                self.check_server()
+
+    def rejoin(self):
+        """From a kick message or the main menu back into the world: dismiss
+        the message, click JOIN LAST PLAYED SESSION (via JOIN ARK if that's
+        all there is) and wait until no menu or message has shown for 30 s.
+        Returns True once back, False after rejoin_give_up_min."""
+        give_up = time.time() + self.t.get("rejoin_give_up_min", 20) * 60
+        retry_s = self.t.get("rejoin_retry_s", 30)
+        chat = self.ui.get("chat_area")
+        joined_at = menu_at = 0.0     # last JOIN LAST PLAYED SESSION / JOIN ARK click
+        clear_since = None            # menus and messages gone since then
+
+        def press(line):
+            click(line["x"] + line["w"] // 2, line["y"] + line["h"] // 2)
+            move_to(960, 1060)        # keep the cursor off the text OCR reads
+
+        while time.time() < give_up:
+            t0 = time.time()
+            self.ctl.check()
+            held = time.time() - t0 > 2     # ARK was hung (loading) or we were paused
+            lines = read_screen_text()
+            kind, text = classify_screen(lines, chat)
+            norm = " ".join(_norm(ln["t"]) for ln in lines)
+            busy = any(w in norm for w in ("loading", "connecting", "joining", "downloading"))
+            if kind == "offline":
+                clear_since = None
+                btn = find_button(lines, DISMISS_BUTTONS)
+                print(f"    {text}" + (f" -> {btn['t'].strip()}" if btn else ""))
+                if btn:
+                    press(btn)
+                self.ctl.sleep(2)
+                continue
+            join = find_button(lines, (JOIN_LAST,), partial=True)
+            if join:
+                clear_since = None
+                if time.time() - joined_at >= retry_s and not busy:   # a join in progress
+                    print("    clicking JOIN LAST PLAYED SESSION")
+                    press(join)
+                    joined_at = time.time()
+                self.ctl.sleep(3)
+                continue
+            ark = find_button(lines, ("join ark",))
+            if ark:
+                clear_since = None
+                if time.time() - menu_at >= 10:
+                    print("    main menu: clicking JOIN ARK")
+                    press(ark)
+                    menu_at = time.time()
+                self.ctl.sleep(3)
+                continue
+            b = screen_brightness()
+            if held or busy or b <= 12 or b >= 230 or clear_since is None:
+                clear_since = time.time()
+            elif time.time() - clear_since >= 30:
+                self.ctl.sleep(self.t["spawn_settle_s"])
+                self.yaw, self.pitch = 0, None
+                return True
+            self.ctl.sleep(2)
+        return False
+
 
 # ----------------------------------------------------------- config
 
@@ -1488,6 +1693,8 @@ def _one_shot(cfg, fn, autostart):
         print("done")
     except StepFailed as e:
         print(f"FAILED: {e}")
+    except Disconnected as e:
+        print(f"OFF THE SERVER: {e}")
     except Stop:
         print("stopped")
     finally:
@@ -1575,6 +1782,34 @@ def _settle_after_focus(bot, ctl, cleanup=None):
             continue
 
 
+def _rejoin(bot, ctl, cfg, why):
+    """Off the server (kicked / disconnected): rejoin, pausing between failed
+    tries (auto-resume retries), then close any UI. The caller respawns."""
+    print(f"  ! [{time.strftime('%H:%M:%S')}] off the server: {why}; rejoining")
+    save_fail_shot(f"off server {why}")
+    ctl.next_run = None
+    if ctl.stats:
+        ctl.stats.error(f"off the server: {why}")
+    ctl.alert("Tek Crafter: off the server", f"{why} - rejoining", key="kick")
+    status = ctl.status
+    while True:
+        ctl.status = "rejoining server"
+        try:
+            if bot.rejoin():
+                break
+            ctl.pause(f"couldn't rejoin the server for {bot.t.get('rejoin_give_up_min', 20)} min "
+                      f"({why})", resume_after_s=cfg["timing"].get("auto_resume_min", 0) * 60)
+            ctl.check()   # holds until resumed
+        except FocusLost:
+            continue
+    ctl.status = status
+    if ctl.stats:
+        ctl.stats.rejoins += 1
+    print(f"  [{time.strftime('%H:%M:%S')}] back on the server")
+    ctl.alert("Tek Crafter: back on the server", "Rejoined; carrying on.", key="rejoin")
+    _settle_after_focus(bot, ctl)
+
+
 def run_loop(cfg, stations, here, ctl):
     """The main crafting loop: visit every station, craft, wait, repeat
     forever (until ctl.stopped). Used by the CLI and the desktop app.
@@ -1600,6 +1835,7 @@ def run_loop(cfg, stations, here, ctl):
 
     def failed(why):
         nonlocal failures
+        bot.check_server()   # kicked: not a failure, rejoin instead
         failures += 1
         if ctl.stats:
             ctl.stats.error(why)
@@ -1624,8 +1860,14 @@ def run_loop(cfg, stations, here, ctl):
     try:
         pos = 0
         bed = here
+        wait_until = None   # end of the between-cycles wait; survives a rejoin or focus loss
         while True:
             try:
+                if wait_until:
+                    ctl.next_run = wait_until
+                    ctl.status = f"waiting (cycle {cycles} done)"
+                    bot.wait(wait_until - time.time())
+                    wait_until = ctl.next_run = None
                 # always travel, even with one station: a fresh spawn is what
                 # makes the calibrated aims line up
                 if bed is None:
@@ -1662,12 +1904,12 @@ def run_loop(cfg, stations, here, ctl):
                     if ctl.stats:
                         ctl.stats.end_cycle()
                     mins = cfg["cycle_wait_minutes"]
-                    ctl.next_run = time.time() + mins * 60
-                    nxt = time.strftime('%H:%M', time.localtime(ctl.next_run))
+                    wait_until = time.time() + mins * 60
+                    nxt = time.strftime('%H:%M', time.localtime(wait_until))
                     print(f"  cycle {cycles} done; waiting {mins:g} min (next run {nxt})")
-                    ctl.status = f"waiting (cycle {cycles} done)"
-                    ctl.sleep(mins * 60)
-                    ctl.next_run = None
+            except Disconnected as e:
+                bed = None
+                _rejoin(bot, ctl, cfg, str(e))
             except FocusLost:
                 # inputs may have gone to another window mid-step: camera and UI
                 # state are unknown, so close any UI and respawn at this station
@@ -1711,7 +1953,14 @@ def run_inventory_loop(cfg, ctl):
                 print(f"  ! [{time.strftime('%H:%M:%S')}] ARK lost focus mid-round; retrying")
                 _settle_after_focus(bot, ctl, bot.close_own_inventory)
                 continue
+            except Disconnected as e:
+                _rejoin(bot, ctl, cfg, str(e))
+                continue
             except StepFailed as e:
+                why = bot.off_server()
+                if why:
+                    _rejoin(bot, ctl, cfg, why)
+                    continue
                 fails += 1
                 if ctl.stats:
                     ctl.stats.error(str(e))
@@ -1728,9 +1977,11 @@ def run_inventory_loop(cfg, ctl):
             ctl.next_run = time.time() + mins * 60
             ctl.status = f"waiting (round {rounds} done)"
             try:
-                ctl.sleep(mins * 60)
+                bot.wait(mins * 60)
             except FocusLost:
                 pass   # nothing was in progress
+            except Disconnected as e:
+                _rejoin(bot, ctl, cfg, str(e))
             ctl.next_run = None
     except Stop:
         print("stopped")

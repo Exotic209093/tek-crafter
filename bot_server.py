@@ -331,7 +331,7 @@ class Server:
         cfg = copy.deepcopy(self.cfg)
         self.ctl = eng.Control(cfg["window_title"], paused=False, hotkeys=False)
         ctl = self.ctl
-        ctl.on_alert = lambda title, msg: notify(self.cfg, "pause", title, msg)
+        ctl.on_alert = lambda title, msg, key="pause": notify(self.cfg, key, title, msg)
         ctl.on_station = self.station_alert
         ctl.stats = eng.RunStats(job)
         threading.Thread(target=self.close_capture, daemon=True).start()

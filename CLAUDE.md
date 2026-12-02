@@ -37,6 +37,11 @@ See README.md for layout. Facts that aren't obvious from the code:
   `logs/last_run.json`. `Control.unskip` takes retry requests from the app. `app.alert_missed` (default 5)
   sends a phone alert when one station pass misses that many targets. The bot can't tell an empty bench
   from a full one: pressing craft without materials raises no error.
+- Kick/disconnect recovery (`Bot.off_server` / `Bot.rejoin`, `Disconnected`) reads the screen with
+  `ocr.ps1` (Windows.Media.Ocr via PowerShell, ~1.5 s, no Python deps). Kick texts come from ARK's
+  `ShooterGame/Content/Localization/Game/en/ShooterGame.archive`. OCR also reads chat, so
+  `ui.chat_area` is ignored for kick phrases. ARK's `ShooterGame.log` is empty: no log to watch.
+  Unverified in game: no real kick screenshot yet (`shots/fail/*off_server*` once one happens).
 - Inventory crafting is still unverified in game (`shots/inv_debug/` holds per-step screenshots).
 
 ## Verify
@@ -45,5 +50,6 @@ See README.md for layout. Facts that aren't obvious from the code:
 python -m py_compile ark_chem.py bot_server.py calibrate_bed.py aimfind.py slotpick.py
 python test_checks.py
 python test_stats.py
+python test_rejoin.py
 node --check desktop/main.js; node --check desktop/renderer/app.js; node --check desktop/renderer/overlay.js
 ```

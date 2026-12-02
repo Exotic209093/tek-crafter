@@ -299,7 +299,8 @@ function renderStats() {
     tile("queued", s.crafted, "g") +
     tile("missed", s.missed, s.missed ? "r" : "") +
     tile("success", tries ? rate + "%" : "–", tries && rate < 80 ? "r" : tries ? "g" : "") +
-    tile("skipped now", Object.keys(s.skipped).length, Object.keys(s.skipped).length ? "y" : "");
+    tile("skipped now", Object.keys(s.skipped).length, Object.keys(s.skipped).length ? "y" : "") +
+    (s.rejoins ? tile("rejoins", s.rejoins, "y") : "");
 
   // cycle bars: crafted (green) stacked under missed (red), newest right
   const cl = s.cycle_log.slice(-30);
